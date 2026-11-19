@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -484,6 +485,34 @@ func TestIntegrationErrorConditions(t *testing.T) {
 			t.Errorf("Expected ErrTaken for duplicate registration, got %v", err)
 		}
 	})
+}
+
+func TestIntegrationStartWithUnavailableEndpoint(t *testing.T) {
+	endpoints := getTestEndpoints()
+	if endpoints == nil {
+		t.Skip("Skipping integration test - no ETCD_ENDPOINTS set")
+	}
+
+	blackhole, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to open the unavailable endpoint: %v", err)
+	}
+	t.Cleanup(func() { blackhole.Close() })
+
+	const dialTimeout = 3 * time.Second
+	started := time.Now()
+	c, node := registerNode(t, Options{
+		Endpoints:   append([]string{blackhole.Addr().String()}, endpoints...),
+		Cluster:     "unavailable-endpoint-cluster",
+		DialTimeout: dialTimeout,
+	}, "survivor@h")
+	if elapsed := time.Since(started); elapsed >= dialTimeout {
+		t.Fatalf("start took %v, it waited for the unavailable endpoint", elapsed)
+	}
+
+	if err := c.RegisterApplicationRoute(appRoute(node.Name(), "survivor-app", 10)); err != nil {
+		t.Fatalf("failed to publish the application route: %v", err)
+	}
 }
 
 // TestIntegrationVersion tests version information

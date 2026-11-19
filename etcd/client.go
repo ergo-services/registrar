@@ -3,13 +3,13 @@ package etcd
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"ergo.services/ergo/gen"
+	"github.com/coreos/go-semver/semver"
 	etcdversion "go.etcd.io/etcd/api/v3/version"
 	etcdcli "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
@@ -212,7 +212,6 @@ func Create(options Options) (gen.Registrar, error) {
 		DialKeepAliveTime:    options.KeepAlive,
 		MaxCallSendMsgSize:   2 * 1024 * 1024, // 2MB
 		MaxCallRecvMsgSize:   4 * 1024 * 1024, // 4MB
-		RejectOldCluster:     true,
 		LogConfig: &zap.Config{
 			Level:         etcdloglevel,
 			Encoding:      "json",
@@ -237,12 +236,64 @@ func Create(options Options) (gen.Registrar, error) {
 
 	cli, err := etcdcli.New(config)
 	if err != nil {
-		if errors.Is(err, etcdcli.ErrOldCluster) {
-			// The client supports one minor back: this needs a server upgrade.
-			return nil, fmt.Errorf("etcd server is too old for client %s, it needs etcd 3.6 or newer: %w",
-				etcdversion.Version, err)
-		}
 		return nil, fmt.Errorf("failed to create etcd client: %w", err)
+	}
+
+	type status struct {
+		version string
+		err     error
+	}
+	endpoints := cli.Endpoints()
+	statuses := make(chan status, len(endpoints))
+	statusCtx, statusCancel := context.WithTimeout(context.Background(), options.DialTimeout)
+	for _, endpoint := range endpoints {
+		go func() {
+			resp, err := cli.Status(statusCtx, endpoint)
+			if err != nil {
+				statuses <- status{err: err}
+				return
+			}
+			if resp.Leader == 0 {
+				statuses <- status{err: fmt.Errorf("etcd member %s has no leader", endpoint)}
+				return
+			}
+			statuses <- status{version: resp.Version}
+		}()
+	}
+	var answer status
+	var failure error
+	for range endpoints {
+		answer = <-statuses
+		if answer.err == nil {
+			break
+		}
+		if failure == nil {
+			failure = answer.err
+		}
+	}
+	statusCancel()
+	if answer.err != nil {
+		cli.Close()
+		return nil, fmt.Errorf("failed to create etcd client: %w", failure)
+	}
+
+	current := semver.New(etcdversion.Version)
+	required := semver.Version{Major: current.Major, Minor: current.Minor}
+	for i, known := range etcdversion.AllVersions {
+		if known.Equal(required) && i > 0 {
+			required = etcdversion.AllVersions[i-1]
+			break
+		}
+	}
+	server, err := semver.NewVersion(answer.version)
+	if err != nil {
+		cli.Close()
+		return nil, fmt.Errorf("unable to parse etcd server version %q: %w", answer.version, err)
+	}
+	if server.LessThan(required) {
+		cli.Close()
+		return nil, fmt.Errorf("etcd server %s is too old for client %s, it needs etcd %d.%d or newer: %w",
+			answer.version, etcdversion.Version, required.Major, required.Minor, etcdcli.ErrOldCluster)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

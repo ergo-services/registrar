@@ -671,9 +671,11 @@ func (c *client) seedMirror() (int64, error) {
 		return 0, err
 	}
 
+	registered := make(map[gen.Atom]struct{})
 	nodes := make(map[gen.Atom][]gen.Route)
 	for _, kv := range resp.Responses[0].GetResponseRange().Kvs {
 		name := gen.Atom(strings.TrimPrefix(string(kv.Key), c.pathNodes))
+		registered[name] = struct{}{}
 		routes, err := decodeRoutes(kv.Value)
 		if err != nil {
 			c.node.Log().Error("(registrar) failed to decode routes of node %s: %v", name, err)
@@ -682,10 +684,21 @@ func (c *client) seedMirror() (int64, error) {
 		nodes[name] = routes
 	}
 
+	type orphan struct {
+		key  string
+		rev  int64
+		node gen.Atom
+	}
+	var orphans []orphan
+
 	apps := make(map[gen.Atom]map[gen.Atom]gen.ApplicationRoute)
 	for _, kv := range resp.Responses[1].GetResponseRange().Kvs {
 		appName, nodeName, ok := c.splitApplicationKey(string(kv.Key))
 		if ok == false {
+			continue
+		}
+		if _, alive := registered[nodeName]; kv.Lease == 0 && alive == false {
+			orphans = append(orphans, orphan{key: string(kv.Key), rev: kv.ModRevision, node: nodeName})
 			continue
 		}
 		route, err := decodeApplicationRoute(kv.Value)
@@ -702,6 +715,23 @@ func (c *client) seedMirror() (int64, error) {
 	leaving := make(map[gen.Atom]struct{})
 	for _, kv := range resp.Responses[2].GetResponseRange().Kvs {
 		leaving[gen.Atom(strings.TrimPrefix(string(kv.Key), c.pathLeaving))] = struct{}{}
+	}
+
+	for _, o := range orphans {
+		octx, ocancel := c.requestContext()
+		txn, err := c.cli.Txn(octx).If(
+			etcdcli.Compare(etcdcli.ModRevision(o.key), "=", o.rev),
+			etcdcli.Compare(etcdcli.CreateRevision(c.pathNodes+string(o.node)), "=", 0),
+		).Then(etcdcli.OpDelete(o.key)).Commit()
+		ocancel()
+		switch {
+		case err != nil:
+			c.node.Log().Warning("(registrar) unable to remove orphaned route %s: %v", o.key, err)
+		case txn.Succeeded:
+			c.node.Log().Warning("(registrar) removed orphaned route %s (no lease, node %s is not registered)", o.key, o.node)
+		default:
+			c.node.Log().Info("(registrar) orphaned route %s changed or was removed concurrently, left as is", o.key)
+		}
 	}
 
 	c.mirror.reconcile(nodes, apps, leaving, resp.Header.Revision, c.graceTicks)
