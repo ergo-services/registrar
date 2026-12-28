@@ -55,7 +55,8 @@ func (c *client) Resolve(name gen.Atom) ([]gen.Route, error) {
 }
 
 func (c *client) ResolveApplication(name gen.Atom) (gen.ApplicationRoutes, error) {
-	// Never blocks, never issues an RPC: callers route on this per request.
+	// Once seeded, never blocks and never issues an RPC: callers route on this
+	// per request.
 	c.mirror.lock.RLock()
 	entry, ok := c.mirror.apps[name]
 	seeded := c.mirror.seeded
@@ -86,8 +87,9 @@ func (c *client) ResolveApplication(name gen.Atom) (gen.ApplicationRoutes, error
 		return nil, gen.ErrNoRoute
 	}
 
-	// The very first resolve can race the initial snapshot.
-	key := c.pathApps + string(name)
+	// The very first resolve can race the initial snapshot. Answer from etcd and
+	// leave the mirror alone: only the snapshot and the watch add routes there.
+	key := c.pathApps + string(name) + "/"
 	ctx, cancel := context.WithTimeout(context.Background(), c.options.RequestTimeout)
 	defer cancel()
 
@@ -96,9 +98,9 @@ func (c *client) ResolveApplication(name gen.Atom) (gen.ApplicationRoutes, error
 		return nil, err
 	}
 
-	c.mirror.lock.Lock()
+	entry = &appEntry{routes: make(map[gen.Atom]gen.ApplicationRoute, len(resp.Kvs))}
 	for _, kv := range resp.Kvs {
-		appName, nodeName, ok := c.splitApplicationKey(string(kv.Key))
+		_, nodeName, ok := c.splitApplicationKey(string(kv.Key))
 		if ok == false {
 			continue
 		}
@@ -107,23 +109,14 @@ func (c *client) ResolveApplication(name gen.Atom) (gen.ApplicationRoutes, error
 			c.node.Log().Error("(registrar) failed to decode application route %s: %v", kv.Key, decErr)
 			continue
 		}
-		c.mirror.putAppRoute(appName, nodeName, route, kv.ModRevision)
+		entry.routes[nodeName] = route
 	}
-	// Read back under the same lock: a concurrent sweep may drop the entry.
-	entry, ok = c.mirror.apps[name]
-	if ok {
-		healthy, suspect = splitAppRoutes(entry)
-		rrGen = entry.rrGen
-	}
-	c.mirror.lock.Unlock()
 
-	if len(healthy) == 0 && len(suspect) == 0 {
+	healthy, _ = splitAppRoutes(entry)
+	if len(healthy) == 0 {
 		return nil, gen.ErrNoRoute
 	}
-	if len(healthy) == 0 {
-		return rotateAppRoutes(entry, suspect, rrGen), nil
-	}
-	return append(rotateAppRoutes(entry, healthy, rrGen), suspect...), nil
+	return rotateAppRoutes(entry, healthy, entry.rrGen), nil
 }
 
 // rotateAppRoutes selects a winner via smooth weighted round-robin and
